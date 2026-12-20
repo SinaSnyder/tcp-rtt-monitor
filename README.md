@@ -90,5 +90,3 @@ Run automatic tests:
 python -m unittest discover -s tests -v
 ```
 
-## Deliverable
-Zip the project as: `HW1 - [Full Name] - [Student ID].zip` containing source code, README, final report, and sample results.
