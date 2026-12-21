@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """End-to-end smoke test: server in-process + concurrent clients."""
-import csv
 import os
 import socket
 import sys
 import threading
 import time
 
-os.chdir(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.getcwd())
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+os.chdir(PROJECT_ROOT)
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
 import server as srvmod
 import client as clmod
@@ -17,12 +18,16 @@ CSV_FILE = "results.csv"
 with open(CSV_FILE, "w", newline="", encoding="utf-8") as f:
     f.write(",".join(srvmod.HEADER) + "\n")
 
+srvmod._csv_header_written = False
+srvmod._recorded_sessions.clear()
+
 listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
 listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
 listener.bind(("127.0.0.1", 5124))
 listener.listen(50)
 stop = threading.Event()
 handlers = []
+
 
 def accept_loop():
     listener.settimeout(0.5)
@@ -35,20 +40,25 @@ def accept_loop():
         handlers.append(h)
         h.start()
 
+
 t = threading.Thread(target=accept_loop, daemon=True)
 t.start()
 time.sleep(0.3)
 
 results = []
 
+
 def run_client(cid, window):
     try:
-        c = clmod.Client(cid, 15, "127.0.0.1", 5124, window, 2)
+        c = clmod.Client(cid, 20, "127.0.0.1", 5124, window, 2)
         c.run()
-        results.append((cid, "OK", c.session_id, c.successful_pings,
-                        c.lost_pings, c.retransmissions, len(c.valid_samples)))
+        results.append((
+            cid, "OK", c.session_id, c.successful_pings,
+            c.lost_pings, c.retransmissions, len(c.valid_samples),
+        ))
     except Exception as e:
         results.append((cid, "ERR", repr(e), 0, 0, 0, 0))
+
 
 threads = [
     threading.Thread(target=run_client, args=("c1", 4)),
@@ -72,7 +82,7 @@ for r in results:
     print(r)
 
 print("\nCSV contents:")
-with open(CSV_FILE) as f:
+with open(CSV_FILE, encoding="utf-8") as f:
     print(f.read())
 
 ok = all(r[1] == "OK" for r in results) and len(results) == 2
