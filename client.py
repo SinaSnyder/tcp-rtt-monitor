@@ -32,7 +32,6 @@ Protocol (every message is a single text line terminated by '\\n'):
 import argparse
 import json
 import socket
-import sys
 import threading
 import time
 
@@ -51,8 +50,6 @@ class Attempt:
 
 
 class RequestEntry:
-    """Tracks one logical PING request (sequence_number) across its attempts."""
-
     __slots__ = (
         "seq", "attempts", "latest_attempt", "retries_done",
         "timeout_interval", "max_retx", "completed", "successful", "rtt",
@@ -60,7 +57,6 @@ class RequestEntry:
 
     def __init__(self, seq, send_time, timeout_interval, max_retx):
         self.seq = seq
-        # attempt number -> Attempt
         self.attempts = {1: Attempt(1, send_time)}
         self.latest_attempt = 1
         self.retries_done = 0
@@ -81,8 +77,6 @@ class RequestEntry:
 
 
 class RTTState:
-    """EstimatedRTT / DevRTT / TimeoutInterval estimator (class formulas)."""
-
     def __init__(self):
         self.estimated_rtt = None
         self.dev_rtt = None
@@ -90,7 +84,6 @@ class RTTState:
         self.initialized = False
 
     def update(self, sample_rtt_ms):
-        """Update with a valid (non-retransmitted, per Karn) SampleRTT."""
         if not self.initialized:
             self.estimated_rtt = sample_rtt_ms
             self.dev_rtt = sample_rtt_ms / 2.0
@@ -113,7 +106,10 @@ class RTTState:
 class Client:
     def __init__(self, client_id, total_pings, host, port, window, max_retx):
         self.client_id = client_id
-        self.total_pings = max(int(total_pings), MIN_PINGS)
+        requested = int(total_pings)
+        if requested < MIN_PINGS:
+            print(f"[Client {self.client_id}] Warning: total_pings={requested} < {MIN_PINGS}; clamping to {MIN_PINGS}.")
+        self.total_pings = max(requested, MIN_PINGS)
         self.host = host
         self.port = int(port)
         self.window = max(1, int(window))
@@ -123,22 +119,21 @@ class Client:
 
         self._lock = threading.Lock()
         self._cv = threading.Condition(self._lock)
+        self._send_lock = threading.Lock()
         self._buffer = ""
         self._running = True
         self.stats_ok = threading.Event()
 
-        self.in_flight = {}          # seq -> RequestEntry (outstanding requests)
-        self.next_seq = 1            # next logical request to send
-        self.done_sending = False
+        self.in_flight = {}
+        self.next_seq = 1
 
         self.rtt = RTTState()
-        self.valid_samples = []      # (seq, rtt_ms) per Karn (first-attempt successes)
+        self.valid_samples = []
         self.successful_pings = 0
         self.lost_pings = 0
-        self.total_attempts = 0      # every transmission (original + retransmissions)
-        self.retransmissions = 0     # retransmission events
+        self.total_attempts = 0
+        self.retransmissions = 0
 
-    # ---- connection / handshake ----
     def connect(self):
         self.sock = socket.create_connection((self.host, self.port), timeout=10)
         self.sock.settimeout(None)
@@ -146,7 +141,8 @@ class Client:
         self._perform_handshake()
 
     def send(self, data):
-        self.sock.sendall(data.encode("utf-8"))
+        with self._send_lock:
+            self.sock.sendall(data.encode("utf-8"))
 
     def _read_line(self):
         while "\n" not in self._buffer:
@@ -162,11 +158,9 @@ class Client:
         if not line or not line.startswith("WELCOME"):
             raise RuntimeError(f"Handshake failed: {line!r}")
         parts = line.split()
-        # WELCOME <client_id> <session_id>
         self.session_id = parts[2] if len(parts) >= 3 else None
         print(f"[Client {self.client_id}] Connected. Session {self.session_id}")
 
-    # ---- receiver thread ----
     def receiver_loop(self):
         try:
             while self._running:
@@ -174,7 +168,7 @@ class Client:
                 if line is None:
                     break
                 self.handle_line(line)
-        except (OSError, Exception):
+        except OSError:
             pass
         finally:
             with self._cv:
@@ -186,7 +180,7 @@ class Client:
         if not parts:
             return
         cmd = parts[0]
-        if cmd == "PONG" and len(parts) >= 3:
+        if cmd == "PONG" and len(parts) == 3:
             try:
                 seq = int(parts[1])
                 attempt = int(parts[2])
@@ -203,11 +197,9 @@ class Client:
         with self._cv:
             entry = self.in_flight.get(seq)
             if entry is None or entry.completed:
-                # Duplicate or late response after final failure -> ignore
                 return
             att = entry.attempts.get(attempt)
             if att is None:
-                # Response to an unknown/old attempt -> ignore
                 return
 
             rtt_ms = (now - att.send_time) * 1000.0
@@ -216,15 +208,18 @@ class Client:
             entry.rtt = rtt_ms
 
             self.successful_pings += 1
-            # Karn's algorithm: only first-attempt successes are valid RTT samples
             if entry.retries_done == 0:
                 self.rtt.update(rtt_ms)
                 self.valid_samples.append((seq, rtt_ms))
+                est_str = f"{self.rtt.estimated_rtt:.2f}ms"
+                dev_str = f"{self.rtt.dev_rtt:.2f}ms"
+            else:
+                est_str = f"{self.rtt.estimated_rtt:.2f}ms" if self.rtt.estimated_rtt is not None else "N/A"
+                dev_str = f"{self.rtt.dev_rtt:.2f}ms" if self.rtt.dev_rtt is not None else "N/A"
 
             print(
                 f"[RTT] seq={seq} attempt={attempt} SampleRTT={rtt_ms:.2f}ms "
-                f"EstimatedRTT={self.rtt.estimated_rtt:.2f}ms "
-                f"DevRTT={self.rtt.dev_rtt:.2f}ms "
+                f"EstimatedRTT={est_str} DevRTT={dev_str} "
                 f"TimeoutInterval={self.rtt.timeout_interval:.2f}ms"
             )
             self._print_pending()
@@ -232,13 +227,14 @@ class Client:
             self._cv.notify_all()
 
     def _print_pending(self):
-        print(f"  Pending ACK: {len(self.in_flight)} request(s)")
+        pending_seqs = sorted(self.in_flight.keys())
+        preview = pending_seqs[:8]
+        suffix = "..." if len(pending_seqs) > 8 else ""
+        print(f"  Pending ACK: {len(self.in_flight)} request(s) {preview}{suffix}")
 
-    # ---- sender (window-based) ----
     def _sender_loop(self):
         while True:
             with self._cv:
-                # Transmit new requests while the window allows
                 while (
                     self.next_seq <= self.total_pings
                     and len(self.in_flight) < self.window
@@ -257,11 +253,10 @@ class Client:
 
                 if not self.in_flight:
                     if self.next_seq > self.total_pings:
-                        break  # everything finished
+                        break
                     self._cv.wait(0.1)
                     continue
 
-                # Wait until the next response or the earliest timeout
                 now = time.time()
                 earliest = min(
                     e.current_send_time() + e.timeout_interval / 1000.0
@@ -271,14 +266,12 @@ class Client:
                 self._cv.wait(wait_for)
                 now = time.time()
 
-                # Process timeouts of the latest attempt of each outstanding request
                 for seq in list(self.in_flight.keys()):
                     entry = self.in_flight.get(seq)
                     if entry is None or entry.completed:
                         continue
                     if now >= entry.current_send_time() + entry.timeout_interval / 1000.0:
                         if entry.retries_done < entry.max_retx:
-                            # Retransmit: new attempt, doubled timeout (exponential backoff)
                             entry.add_retransmission(
                                 time.time(), entry.timeout_interval * 2.0
                             )
@@ -290,7 +283,6 @@ class Client:
                                 f"timeout={entry.timeout_interval:.2f}ms"
                             )
                         else:
-                            # All attempts exhausted -> request lost
                             entry.completed = True
                             entry.successful = False
                             self.lost_pings += 1
@@ -301,7 +293,6 @@ class Client:
                             self.in_flight.pop(seq, None)
                             self._cv.notify_all()
 
-    # ---- final statistics ----
     def _send_stats(self):
         total = self.total_pings
         successful = self.successful_pings
@@ -357,8 +348,15 @@ class Client:
         line = "STATS " + json.dumps(stats) + "\n"
         print(f"[STATS] {json.dumps(stats)}")
         self.stats_ok.clear()
-        self.send(line)
-        self.stats_ok.wait(timeout=5)
+        try:
+            self.send(line)
+        except OSError as exc:
+            print(f"[Client {self.client_id}] Failed to send STATS: {exc}")
+            return
+        if self.stats_ok.wait(timeout=5):
+            print(f"[Client {self.client_id}] STATS_OK received for session {self.session_id}")
+        else:
+            print(f"[Client {self.client_id}] Warning: STATS_OK timed out")
 
     def run(self):
         self.connect()
@@ -368,7 +366,9 @@ class Client:
             self._sender_loop()
         finally:
             self._send_stats()
-            self._running = False
+            with self._cv:
+                self._running = False
+                self._cv.notify_all()
             try:
                 self.sock.close()
             except OSError:
