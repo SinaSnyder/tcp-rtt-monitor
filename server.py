@@ -125,7 +125,7 @@ class ClientHandler(threading.Thread):
         cmd = parts[0]
 
         if cmd == "HELLO":
-            if len(parts) < 2 or len(parts) > 2:
+            if len(parts) != 2:
                 self.error(100)
                 return
             with self._state_lock:
