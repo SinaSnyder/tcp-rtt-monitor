@@ -82,6 +82,11 @@ class RTTState:
         self.dev_rtt = None
         self.timeout_interval = INITIAL_TIMEOUT_MS
         self.initialized = False
+        self.backed_off = False
+
+    def apply_backoff(self):
+        self.timeout_interval *= 2.0
+        self.backed_off = True
 
     def update(self, sample_rtt_ms):
         if not self.initialized:
@@ -97,6 +102,7 @@ class RTTState:
                 + BETA * abs(sample_rtt_ms - self.estimated_rtt)
             )
         self.timeout_interval = self.estimated_rtt + 4 * self.dev_rtt
+        self.backed_off = False
         return self.timeout_interval
 
     def current_timeout(self):
@@ -211,12 +217,9 @@ class Client:
             if entry.retries_done == 0:
                 self.rtt.update(rtt_ms)
                 self.valid_samples.append((seq, rtt_ms))
-                est_str = f"{self.rtt.estimated_rtt:.2f}ms"
-                dev_str = f"{self.rtt.dev_rtt:.2f}ms"
-            else:
-                est_str = f"{self.rtt.estimated_rtt:.2f}ms" if self.rtt.estimated_rtt is not None else "N/A"
-                dev_str = f"{self.rtt.dev_rtt:.2f}ms" if self.rtt.dev_rtt is not None else "N/A"
 
+            est_str = f"{self.rtt.estimated_rtt:.2f}ms" if self.rtt.estimated_rtt is not None else "N/A"
+            dev_str = f"{self.rtt.dev_rtt:.2f}ms" if self.rtt.dev_rtt is not None else "N/A"
             print(
                 f"[RTT] seq={seq} attempt={attempt} SampleRTT={rtt_ms:.2f}ms "
                 f"EstimatedRTT={est_str} DevRTT={dev_str} "
@@ -272,6 +275,8 @@ class Client:
                         continue
                     if now >= entry.current_send_time() + entry.timeout_interval / 1000.0:
                         if entry.retries_done < entry.max_retx:
+                            if not self.rtt.backed_off:
+                                self.rtt.apply_backoff()
                             entry.add_retransmission(
                                 time.time(), entry.timeout_interval * 2.0
                             )
