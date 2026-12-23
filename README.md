@@ -35,11 +35,22 @@ Arguments & options:
 - `--window`: window size (maximum concurrent unacknowledged requests)
 - `--max-retx`: maximum retransmissions per request
 
-Multiple clients can run concurrently:
+Multiple clients can run concurrently (Linux/macOS):
 ```bash
 python client.py c1 100 --window 4 &
 python client.py c2 100 --window 10 &
 python client.py c3 100 --window 1 &
+```
+
+Concurrent execution on Windows (PowerShell):
+```powershell
+1..5 | ForEach-Object {
+    $id = "c$_"
+    $win = @(4,1,10,4,6)[$_ - 1]
+    Start-Process python `
+        -ArgumentList "client.py $id 25 --window $win --max-retx 3" `
+        -NoNewWindow -PassThru
+} | Wait-Process
 ```
 
 ## How delay and drop rate are set
@@ -67,6 +78,7 @@ Reads `results.csv` and provides:
 - First valid sample: `EstimatedRTT = SampleRTT`, `DevRTT = SampleRTT / 2`.
 - Initial `TimeoutInterval`: `1000 ms` before the first valid sample.
 - **Karn's algorithm**: `SampleRTT` from retransmitted requests is excluded from updating `EstimatedRTT`/`DevRTT` and is not counted in `valid_rtt_samples`.
+- **Timeout backoff**: on timeout, `TimeoutInterval` doubles; after a backoff, it is recomputed from the formula once the first valid `SampleRTT` arrives.
 - **Jitter**: mean absolute difference of consecutive valid RTT samples sorted by `sequence_number` (`null` if fewer than 2 valid samples).
 - **Packet loss rate**: `(lost_pings / total_pings) * 100`.
 
