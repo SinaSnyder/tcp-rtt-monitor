@@ -18,6 +18,8 @@ develop-eggs/
 *.egg-info/
 *.egg
 *.pdf
+*.docx
+*.zip
 
 # Virtual environments
 venv/
