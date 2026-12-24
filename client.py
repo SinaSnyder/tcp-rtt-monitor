@@ -199,7 +199,7 @@ class Client:
             print(f"[Client {self.client_id}] Server ERROR: {line}")
 
     def on_pong(self, seq, attempt):
-        now = time.time()
+        now = time.perf_counter()
         with self._cv:
             entry = self.in_flight.get(seq)
             if entry is None or entry.completed:
@@ -243,7 +243,7 @@ class Client:
                     and len(self.in_flight) < self.window
                 ):
                     ti = self.rtt.current_timeout()
-                    send_time = time.time()
+                    send_time = time.perf_counter()
                     entry = RequestEntry(self.next_seq, send_time, ti, self.max_retx)
                     self.in_flight[self.next_seq] = entry
                     self.total_attempts += 1
@@ -260,14 +260,14 @@ class Client:
                     self._cv.wait(0.1)
                     continue
 
-                now = time.time()
+                now = time.perf_counter()
                 earliest = min(
                     e.current_send_time() + e.timeout_interval / 1000.0
                     for e in self.in_flight.values()
                 )
                 wait_for = max(0.0, earliest - now)
                 self._cv.wait(wait_for)
-                now = time.time()
+                now = time.perf_counter()
 
                 for seq in list(self.in_flight.keys()):
                     entry = self.in_flight.get(seq)
@@ -278,7 +278,7 @@ class Client:
                             if not self.rtt.backed_off:
                                 self.rtt.apply_backoff()
                             entry.add_retransmission(
-                                time.time(), entry.timeout_interval * 2.0
+                                time.perf_counter(), entry.timeout_interval * 2.0
                             )
                             self.total_attempts += 1
                             self.retransmissions += 1
